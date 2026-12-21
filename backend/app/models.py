@@ -80,6 +80,7 @@ class Workspace(db.Model):
             "topics_message": self.topics_message,
             "topics_error": self.topics_error,
             "file_count": len(self.files),
+            "files": [f.to_dict() for f in self.files],
             "created_at": self.created_at.isoformat(),
         }
 
@@ -97,6 +98,20 @@ class ResourceFile(db.Model):
     # sha256 of the PDF bytes; lets later steps recognise a re-upload of the
     # same file (incremental ingestion).
     content_hash = db.Column(db.String(64), nullable=True)
+    # Per-file ingestion state: pending -> extracting -> embedding -> ready,
+    # or failed (with error_message). Only files that aren't "ready" are
+    # (re)processed, so one bad PDF doesn't block the others and adding a
+    # file never re-reads the files that are already indexed.
+    status = db.Column(db.String(20), nullable=False, default="pending", server_default="pending")
+    error_message = db.Column(db.Text, nullable=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "filename": self.filename,
+            "status": self.status,
+            "error_message": self.error_message,
+        }
 
 
 class Chunk(db.Model):

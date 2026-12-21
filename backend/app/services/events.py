@@ -30,12 +30,15 @@ def _channel(workspace_id):
     return f"workspace:{workspace_id}:events"
 
 
-def publish_stage(workspace_id, track, stage, message=None, error=None):
-    """Publish a stage update for workspace_id on the given track
-    ("ingestion" or "topics" — see app/tasks/celery_tasks.py). Never
+def publish_stage(workspace_id, track, stage, message=None, error=None, extra=None):
+    """Publish a stage update for workspace_id on the given track:
+    "ingestion" (whole workspace), "file" (one file; `extra` carries its
+    file_id/filename) or "topics" — see app/tasks/celery_tasks.py. Never
     raises — a Redis hiccup shouldn't fail ingestion, since the DB stage
     columns are still updated by the caller regardless."""
     payload = {"track": track, "stage": stage, "message": message, "error": error}
+    if extra:
+        payload.update(extra)
     try:
         _get_client().publish(_channel(workspace_id), json.dumps(payload))
     except Exception:
@@ -44,22 +47,28 @@ def publish_stage(workspace_id, track, stage, message=None, error=None):
         )
 
 
-def subscribe(workspace_id, poll_timeout=15):
-    """Yield parsed JSON stage-update messages for workspace_id as they
-    arrive, or None every `poll_timeout` seconds if nothing arrived (so the
-    caller can emit an SSE keepalive instead of blocking forever). The
-    caller is expected to iterate this from within a streaming response."""
+def open_subscription(workspace_id):
+    """Subscribe to the workspace's channel *now* and return the pubsub
+    handle. The SSE endpoint calls this BEFORE reading the current state
+    from the database: anything published after the subscription is
+    queued for us, and anything before it is already in the DB — so no
+    update can fall in the gap between "read state" and "start listening".
+    The caller must close() the handle."""
     pubsub = _get_client().pubsub()
     pubsub.subscribe(_channel(workspace_id))
-    try:
-        while True:
-            message = pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_timeout)
-            if message is None:
-                yield None
-                continue
-            try:
-                yield json.loads(message["data"])
-            except (TypeError, ValueError):
-                logger.warning("events: dropping malformed message on %s: %r", _channel(workspace_id), message["data"])
-    finally:
-        pubsub.close()
+    return pubsub
+
+
+def listen(pubsub, poll_timeout=15):
+    """Yield parsed JSON stage-update messages from `pubsub` as they
+    arrive, or None every `poll_timeout` seconds if nothing arrived (so the
+    caller can emit an SSE keepalive instead of blocking forever)."""
+    while True:
+        message = pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_timeout)
+        if message is None:
+            yield None
+            continue
+        try:
+            yield json.loads(message["data"])
+        except (TypeError, ValueError):
+            logger.warning("events: dropping malformed message: %r", message["data"])

@@ -2,13 +2,14 @@ import json
 import logging
 import os
 import shutil
+import time
 
 from flask import Blueprint, Response, g, jsonify
 
 from config import Config
 from app.extensions import db
 from app.models import Topic, Workspace
-from app.services.events import subscribe
+from app.services.events import listen, open_subscription
 
 workspace_bp = Blueprint("workspace", __name__)
 
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 TERMINAL_STAGES = {"ready", "failed"}
 KEEPALIVE_SECONDS = 15
+STREAM_MAX_SECONDS = 30 * 60  # a stream never stays open longer than this
 
 
 def _get_owned_workspace(workspace_id):
@@ -79,19 +81,22 @@ def _sse_event(payload):
 
 @workspace_bp.route("/workspace/<workspace_id>/events", methods=["GET"])
 def stream_events(workspace_id):
-    """Server-Sent Events stream covering two independent tracks:
-      - "ingestion": queued -> extracting -> embedding -> ready/failed
-        (gates chat availability).
-      - "topics": pending -> generating -> ready/failed (gates the
-        topics/flashcards sidebar; independent of ingestion failures).
+    """Server-Sent Events stream of ingestion progress. Event payloads
+    carry a `track`:
+      - "ingestion": whole workspace — queued -> extracting -> embedding ->
+        ready/failed (gates chat availability).
+      - "file": one file's status (payload also has file_id + filename).
+      - "topics": only when the topics feature is enabled.
 
-    Replays each track's current state first (covers clients that connect
-    after a stage already happened, e.g. LoadingPage for ingestion or
-    WorkspacePage for topics), then forwards live updates published by the
-    Celery task (see app/services/events.py) until both tracks have each
-    reached a terminal stage. A client only interested in one track (e.g.
-    LoadingPage only cares about "ingestion") simply closes its connection
-    once it sees that track's terminal event."""
+    Ordering matters: we subscribe to Redis FIRST, then read the current
+    state from the database and replay it, then forward live events. An
+    update published at any moment is either already in the DB read or
+    queued on our subscription — it can't slip through the gap. (A live
+    event may repeat one that was just replayed; stage updates are
+    idempotent, so clients don't care.)
+
+    The stream ends once every workspace-level track has reached a
+    terminal stage, or after STREAM_MAX_SECONDS as a safety net."""
     # Ownership check happens here, before entering generate()'s streaming
     # closure — flask.g is only valid within this request context, and the
     # generator runs lazily once the response starts streaming.
@@ -99,41 +104,60 @@ def stream_events(workspace_id):
     if workspace is None:
         return jsonify({"error": "Workspace not found"}), 404
 
-    ingestion_stage = workspace.stage or workspace.status
-    initial_events = [
-        {"track": "ingestion", "stage": ingestion_stage, "message": workspace.stage_message, "error": workspace.error_message},
-    ]
-    if Config.TOPICS_ENABLED:
-        initial_events.append(
-            {"track": "topics", "stage": workspace.topics_stage, "message": workspace.topics_message, "error": workspace.topics_error}
-        )
-    # The stream ends once every active track has reached a terminal stage.
-    tracks_to_finish = len(initial_events)
+    try:
+        pubsub = open_subscription(workspace_id)
+    except Exception:
+        logger.exception("workspace %s: could not subscribe to events", workspace_id)
+        return jsonify({"error": "Live updates are temporarily unavailable"}), 503
+
+    try:
+        db.session.refresh(workspace)  # state as of *after* subscribing
+        initial_events = [
+            {"track": "ingestion", "stage": workspace.stage or workspace.status, "message": workspace.stage_message, "error": workspace.error_message},
+        ]
+        if Config.TOPICS_ENABLED:
+            initial_events.append(
+                {"track": "topics", "stage": workspace.topics_stage, "message": workspace.topics_message, "error": workspace.topics_error}
+            )
+        # Workspace-level tracks that must finish before the stream closes.
+        tracked = {e["track"] for e in initial_events}
+        for f in workspace.files:
+            initial_events.append(
+                {"track": "file", "stage": f.status, "message": None, "error": f.error_message,
+                 "file_id": f.id, "filename": f.filename}
+            )
+    except Exception:
+        pubsub.close()
+        raise
 
     def generate():
-        terminal_tracks = set()
-        for event in initial_events:
-            yield _sse_event(event)
-            if event["stage"] in TERMINAL_STAGES:
-                terminal_tracks.add(event["track"])
-
-        if len(terminal_tracks) == tracks_to_finish:
-            return
-
+        terminal = set()
+        deadline = time.monotonic() + STREAM_MAX_SECONDS
         try:
-            for payload in subscribe(workspace_id, poll_timeout=KEEPALIVE_SECONDS):
+            for event in initial_events:
+                yield _sse_event(event)
+                if event["track"] in tracked and event["stage"] in TERMINAL_STAGES:
+                    terminal.add(event["track"])
+            if tracked <= terminal:
+                return
+
+            for payload in listen(pubsub, poll_timeout=KEEPALIVE_SECONDS):
+                if time.monotonic() > deadline:
+                    break
                 if payload is None:
                     yield ": keepalive\n\n"
                     continue
                 yield _sse_event(payload)
-                if payload.get("stage") in TERMINAL_STAGES:
-                    terminal_tracks.add(payload.get("track"))
-                    if len(terminal_tracks) == tracks_to_finish:
+                if payload.get("track") in tracked and payload.get("stage") in TERMINAL_STAGES:
+                    terminal.add(payload["track"])
+                    if tracked <= terminal:
                         break
         except GeneratorExit:
             raise
         except Exception:
             logger.exception("workspace %s: SSE stream error", workspace_id)
+        finally:
+            pubsub.close()  # also runs when the client disconnects
 
     return Response(
         generate(),

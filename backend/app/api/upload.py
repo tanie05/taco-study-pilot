@@ -18,7 +18,8 @@ def _save_pdfs(workspace_id, pdf_files):
 
     A PDF whose bytes (sha256) already exist in the workspace — from an
     earlier upload or earlier in this same batch — is skipped, so
-    re-uploading a file never duplicates its chunks. Stored names are
+    re-uploading a file never duplicates its chunks (unless the earlier copy
+    failed, in which case it is reset and retried). Stored names are
     prefixed with the hash so two different files that share a filename
     can't overwrite each other on disk.
 
@@ -26,30 +27,36 @@ def _save_pdfs(workspace_id, pdf_files):
     workspace_dir = os.path.join(Config.STORAGE_DIR, workspace_id)
     os.makedirs(workspace_dir, exist_ok=True)
 
-    known_hashes = {
-        h for (h,) in db.session.query(ResourceFile.content_hash).filter_by(workspace_id=workspace_id) if h
+    known = {
+        f.content_hash: f for f in ResourceFile.query.filter_by(workspace_id=workspace_id) if f.content_hash
     }
     added, skipped = [], []
     for f in pdf_files:
         filename = secure_filename(f.filename)
         data = f.read()
         content_hash = hashlib.sha256(data).hexdigest()
-        if content_hash in known_hashes:
-            skipped.append(filename)
+        existing = known.get(content_hash)
+        if existing is not None:
+            if existing.status == "failed":
+                # Re-uploading a file that failed last time = "try it again".
+                existing.status = "pending"
+                existing.error_message = None
+                added.append(filename)
+            else:
+                skipped.append(filename)
             continue
-        known_hashes.add(content_hash)
 
         storage_path = os.path.join(workspace_dir, f"{content_hash[:12]}_{filename}")
         with open(storage_path, "wb") as out:
             out.write(data)
-        db.session.add(
-            ResourceFile(
-                workspace_id=workspace_id,
-                filename=filename,
-                storage_path=storage_path,
-                content_hash=content_hash,
-            )
+        new_file = ResourceFile(
+            workspace_id=workspace_id,
+            filename=filename,
+            storage_path=storage_path,
+            content_hash=content_hash,
         )
+        db.session.add(new_file)
+        known[content_hash] = new_file
         added.append(filename)
     return added, skipped
 
