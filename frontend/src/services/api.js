@@ -2,18 +2,54 @@
 import axios from "axios";
 
 // Must match the frontend's own origin's hostname (both "localhost", not
-// mixed with "127.0.0.1") for the guest_id cookie (see
+// mixed with "127.0.0.1") for the login session cookie (see
 // backend/app/services/auth.py) to be treated as same-site by the browser.
 const baseURL = "http://localhost:5001";
 
-// withCredentials so the guest_id cookie is sent/received cross-origin
+// withCredentials so the session cookie is sent/received cross-origin
 // (frontend on :5173, API on :5001) — paired with supports_credentials +
 // an explicit origin in the backend's CORS config.
 const api = axios.create({ baseURL, withCredentials: true });
 
+// If any request comes back 401 (session expired, logged out in another
+// tab), tell the app so it can show the login screen. Auth endpoints are
+// excluded: a 401 there just means "wrong credentials / not logged in".
+let unauthorizedHandler = null;
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+api.interceptors.response.use(
+  (res) => res,
+  (error) => {
+    const url = error.config?.url ?? "";
+    if (error.response?.status === 401 && !url.startsWith("/auth/")) {
+      unauthorizedHandler?.();
+    }
+    return Promise.reject(error);
+  },
+);
+
+// ---- Auth ----
+export function signup(email, password) {
+  return api.post("/auth/signup", { email, password }).then((res) => res.data);
+}
+
+export function login(email, password) {
+  return api.post("/auth/login", { email, password }).then((res) => res.data);
+}
+
+export function logout() {
+  return api.post("/auth/logout").then((res) => res.data);
+}
+
+// Resolves with the logged-in user, or rejects with a 401 if nobody is.
+export function getMe() {
+  return api.get("/auth/me").then((res) => res.data);
+}
+
 // Uploads PDFs and starts async ingestion; backend returns a workspace_id to
 // subscribe to via subscribeToWorkspaceEvents. Fails with 409 if the caller
-// (guest) already owns a workspace — see addFiles/deleteWorkspace.
+// (user) already owns a workspace — see addFiles/deleteWorkspace.
 export function uploadFiles(files) {
   const formData = new FormData();
   for (const file of files) {
@@ -33,7 +69,7 @@ export function addFiles(workspaceId, files) {
 }
 
 // Returns the caller's single workspace, if any (404 otherwise) — used on
-// app load to restore state across reloads via the guest_id cookie.
+// app load to restore state across reloads via the login session.
 export function getMyWorkspace() {
   return api.get("/workspace/mine").then((res) => res.data);
 }
@@ -55,7 +91,7 @@ export function getWorkspaceStatus(workspaceId) {
 //     message: string | null, error: string | null }
 // Returns an unsubscribe function that closes the underlying connection.
 export function subscribeToWorkspaceEvents(workspaceId, { onEvent, onError }) {
-  // withCredentials so the SSE connection also carries the guest_id cookie.
+  // withCredentials so the SSE connection also carries the session cookie.
   const source = new EventSource(`${baseURL}/workspace/${workspaceId}/events`, {
     withCredentials: true,
   });

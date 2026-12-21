@@ -4,10 +4,57 @@ import ChatPage from "./pages/ChatPage";
 import FlashcardsPage from "./pages/FlashcardsPage";
 import AddFilesModal from "./components/AddFilesModal";
 import ConfirmDialog from "./components/ConfirmDialog";
-import { addFiles, deleteWorkspace, getMyWorkspace } from "./services/api";
+import AuthPage from "./pages/AuthPage";
+import {
+  addFiles,
+  deleteWorkspace,
+  getMe,
+  getMyWorkspace,
+  logout,
+  setUnauthorizedHandler,
+} from "./services/api";
+import { TOPICS_ENABLED } from "./features";
 import "./App.css";
 
+// Auth gate: nothing in the app is reachable until the user is logged in.
+// `user` is undefined while we check the session, null when logged out.
 export default function App() {
+  const [user, setUser] = useState(undefined);
+
+  useEffect(() => {
+    getMe()
+      .then(setUser)
+      .catch(() => setUser(null));
+    // Any later 401 (expired session, logged out in another tab) drops
+    // back to the login screen.
+    setUnauthorizedHandler(() => setUser(null));
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  async function handleLogout() {
+    try {
+      await logout();
+    } finally {
+      setUser(null);
+    }
+  }
+
+  if (user === undefined) {
+    return (
+      <div className="auth-page">
+        <div className="spinner" />
+      </div>
+    );
+  }
+  if (user === null) {
+    return <AuthPage onAuthenticated={setUser} />;
+  }
+  // key={user.id} remounts StudyApp per account so one user's workspace
+  // state can never leak into the next login.
+  return <StudyApp key={user.id} user={user} onLogout={handleLogout} />;
+}
+
+function StudyApp({ user, onLogout }) {
   const [workspaceId, setWorkspaceId] = useState(null);
   const [stage, setStage] = useState("checking"); // checking | upload | loading | ready | failed
   const [errorMessage, setErrorMessage] = useState(null);
@@ -17,9 +64,9 @@ export default function App() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // The guest_id cookie (see backend/app/services/auth.py) lets the
-  // backend recognize a returning guest's workspace, so on load we check
-  // for one instead of always starting at the upload screen.
+  // The login session (see backend/app/services/auth.py) lets the backend
+  // recognize the user's existing workspace, so on load we check for one
+  // instead of always starting at the upload screen.
   useEffect(() => {
     getMyWorkspace()
       .then((workspace) => {
@@ -83,7 +130,7 @@ export default function App() {
   const workspace = hasWorkspace
     ? { fileCount, status: stage === "loading" ? "processing" : stage }
     : null;
-  const flashcardsEnabled = stage === "ready";
+  const flashcardsEnabled = TOPICS_ENABLED && stage === "ready";
 
   return (
     <div className="app-shell">
@@ -91,7 +138,10 @@ export default function App() {
         currentPage={currentPage}
         onNavigate={setCurrentPage}
         workspace={workspace}
+        userEmail={user.email}
+        onLogout={onLogout}
         flashcardsEnabled={flashcardsEnabled}
+        showFlashcardsNav={TOPICS_ENABLED}
         onAddFiles={() => setShowAddFiles(true)}
         onDeleteWorkspace={() => setShowDeleteConfirm(true)}
       />
@@ -127,7 +177,11 @@ export default function App() {
       {showDeleteConfirm && (
         <ConfirmDialog
           title="Delete workspace?"
-          message="This permanently deletes all files, topics, and flashcards in this workspace."
+          message={
+            TOPICS_ENABLED
+              ? "This permanently deletes all files, topics, and flashcards in this workspace."
+              : "This permanently deletes all files and indexed content in this workspace."
+          }
           confirmLabel="Delete"
           confirming={deleting}
           onCancel={() => setShowDeleteConfirm(false)}

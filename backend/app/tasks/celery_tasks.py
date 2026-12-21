@@ -1,6 +1,8 @@
 import logging
+from functools import lru_cache
 
 from app.celery_app import celery_app
+from config import Config
 from app.extensions import db
 from app.models import ResourceFile, Topic, Workspace
 from app.services.events import publish_stage
@@ -31,21 +33,29 @@ def _set_topics_stage(workspace, stage, message=None, error=None):
     publish_stage(workspace.id, "topics", stage, message=message, error=error)
 
 
+@lru_cache(maxsize=1)
+def _get_app():
+    """One Flask app (and so one DB connection pool) per worker process,
+    created lazily on the first task. Building a fresh app per task would
+    open a new pool every time."""
+    from app import create_app
+
+    return create_app()
+
+
 @celery_app.task(name="process_workspace")
 def process_workspace(workspace_id):
     """Background job triggered by POST /upload. Runs two independent
     phases:
       1. Ingestion — extract text from each PDF, chunk + embed it into
-         Qdrant. Success unlocks chat; failure marks the whole workspace
+         the chunks table (pgvector). Success unlocks chat; failure marks the whole workspace
          "failed" and skips phase 2 (nothing to generate topics from).
       2. Topic generation — sampled from the ingested chunks. Tracked
          separately (topics_stage) so a failure here doesn't take chat
          away; it only affects the topics/flashcards sidebar.
     """
-    from app import create_app
-
     # Worker runs in its own process, so it needs its own Flask/DB app context.
-    app = create_app()
+    app = _get_app()
     with app.app_context():
         workspace = db.session.get(Workspace, workspace_id)
         if workspace is None:
@@ -59,13 +69,15 @@ def process_workspace(workspace_id):
             _set_ingestion_stage(workspace, "extracting", f"Reading {len(files)} file(s)...")
             logger.info("workspace %s: extracting text from %d file(s)", workspace_id, len(files))
 
-            all_chunks = []
+            all_chunks = []  # (chunk_text, filename), also used to sample for topics
+            chunks_by_file = []  # (file_id, [chunk_text])
             for f in files:
                 text = extract_text(f.storage_path)
                 chunks = chunk_text(text)
                 logger.info(
                     "workspace %s: %s -> %d chunk(s)", workspace_id, f.filename, len(chunks)
                 )
+                chunks_by_file.append((f.id, chunks))
                 all_chunks.extend((c, f.filename) for c in chunks)
 
             if not all_chunks:
@@ -77,7 +89,10 @@ def process_workspace(workspace_id):
                 workspace_id,
                 len(all_chunks),
             )
-            embed_and_store(workspace_id, all_chunks)
+            # Idempotent per file: chunks already stored are skipped, so
+            # re-processing after "add files" only embeds the new ones.
+            for file_id, chunks in chunks_by_file:
+                embed_and_store(workspace_id, file_id, chunks)
 
             workspace.status = "ready"
             db.session.commit()
@@ -91,6 +106,9 @@ def process_workspace(workspace_id):
             db.session.commit()
             _set_ingestion_stage(workspace, "failed", error=str(exc))
             return  # nothing to generate topics from — skip phase 2 entirely
+
+        if not Config.TOPICS_ENABLED:
+            return  # topics/flashcards feature is switched off (see config.py)
 
         try:
             _set_topics_stage(workspace, "generating", "Generating study topics...")

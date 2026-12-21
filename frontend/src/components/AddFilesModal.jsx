@@ -1,3 +1,4 @@
+import { TOPICS_ENABLED } from "../features";
 import { useState } from "react";
 import UploadDropzone from "./UploadDropzone";
 
@@ -28,8 +29,9 @@ export default function AddFilesModal({ onSubmit, onClose }) {
         </div>
 
         <p className="muted">
-          New files join this workspace, and topics/flashcards are regenerated from everything
-          uploaded so far.
+          {TOPICS_ENABLED
+            ? "New files join this workspace, and topics/flashcards are regenerated from everything uploaded so far."
+            : "New files join this workspace and are indexed for chat."}
         </p>
 
         <UploadDropzone onFilesSelected={setSelectedFiles} />

@@ -1,29 +1,33 @@
 from langchain_core.messages import HumanMessage, SystemMessage
-from qdrant_client.models import FieldCondition, Filter, MatchValue
+from sqlalchemy import select, text
 
 from config import Config
+from app.extensions import db
+from app.models import Chunk
 from app.services.embeddings import get_embedding_model
 from app.services.llm import get_llm
-from app.services.qdrant_client import get_qdrant_client
 
 
 def retrieve_chunks(workspace_id, query, k=None):
-    """Vector-search Qdrant for the chunks most relevant to `query`,
-    restricted to this workspace's documents. Used for both chat answers
-    and flashcard generation (see app/services/topics.py)."""
-    client = get_qdrant_client()
-    embedding_model = get_embedding_model()
-    query_vector = embedding_model.embed_query(query)
+    """Vector-search the chunks table for the chunks most relevant to
+    `query`, restricted to this workspace's documents (cosine distance via
+    pgvector). Used for chat answers and, when enabled, flashcard
+    generation (see app/services/topics.py)."""
+    query_vector = get_embedding_model().embed_query(query)
 
-    results = client.query_points(
-        collection_name=Config.QDRANT_COLLECTION,
-        query=query_vector,
-        query_filter=Filter(
-            must=[FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id))]
-        ),
-        limit=k or Config.RETRIEVAL_K,
+    # The HNSW index is searched first and the workspace filter applied
+    # after; without iterative scan a workspace holding a small share of
+    # all chunks could get fewer than k results back. Recent pgvector
+    # versions already default to this; stating it keeps behaviour
+    # independent of the server's default. Scoped to this transaction.
+    db.session.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
+    stmt = (
+        select(Chunk.text)
+        .where(Chunk.workspace_id == workspace_id)
+        .order_by(Chunk.embedding.cosine_distance(query_vector))
+        .limit(k or Config.RETRIEVAL_K)
     )
-    return [point.payload["text"] for point in results.points]
+    return list(db.session.scalars(stmt))
 
 
 def answer_question(workspace_id, question):

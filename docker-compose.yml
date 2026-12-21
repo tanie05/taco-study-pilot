@@ -4,12 +4,27 @@ services:
     ports:
       - "6380:6379"
 
-  qdrant:
-    image: qdrant/qdrant:latest
+  # PostgreSQL + pgvector: app tables and chunk embeddings.
+  # The pgvector extension is enabled by docker/postgres-init on first start
+  # of an empty volume (migrations also ensure it).
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: taco
+      POSTGRES_PASSWORD: taco_dev_pw
+      POSTGRES_DB: taco
     ports:
-      - "6335:6333"
+      - "5433:5432"
     volumes:
-      - qdrant_data:/qdrant/storage
+      - taco_pg_data:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taco -d taco"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
-  qdrant_data:
+  # Same volume name the manual `docker run` setup used, so existing data is kept.
+  taco_pg_data:
+    name: taco_pg_data

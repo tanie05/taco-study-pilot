@@ -1,7 +1,15 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import Index, func
 
 from app.extensions import db
+from config import Config
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
 
 
 def gen_uuid():
@@ -9,25 +17,27 @@ def gen_uuid():
 
 
 class User(db.Model):
-    """A minimal account model. Guests (anyone browsing without signing up)
-    are lazily-created rows here too — is_guest=True, identified by the
-    guest_id cookie value (see app/services/auth.py) rather than
-    email/password. A future real signup flow just fills in
-    email/password_hash on the same row, so no data migration is needed
-    when a guest eventually creates a real account."""
+    """A registered account. Every user signs up with an email + password;
+    there is no anonymous/guest access. password_hash is a salted hash
+    (werkzeug), never the raw password."""
 
     __tablename__ = "users"
 
     id = db.Column(db.String(36), primary_key=True, default=gen_uuid)
-    is_guest = db.Column(db.Boolean, nullable=False, default=True)
-    guest_id = db.Column(db.String(36), unique=True, nullable=True)
-    email = db.Column(db.String(255), unique=True, nullable=True)
-    password_hash = db.Column(db.String(255), nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    email = db.Column(db.String(255), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    # Emails are unique case-insensitively (the API lowercases them, this
+    # makes the database enforce it too).
+    __table_args__ = (Index("uq_users_email_lower", func.lower(email), unique=True),)
 
     # No cascade here — deleting a User isn't a supported flow yet, so we
     # don't want an accidental User delete to silently wipe workspaces.
     workspaces = db.relationship("Workspace", backref="user")
+
+    def to_dict(self):
+        return {"id": self.id, "email": self.email}
 
 
 class Workspace(db.Model):
@@ -37,10 +47,7 @@ class Workspace(db.Model):
     __tablename__ = "workspaces"
 
     id = db.Column(db.String(36), primary_key=True, default=gen_uuid)
-    # Nullable so pre-existing rows from before this column existed don't
-    # break; they just become inaccessible orphans (no route can match them
-    # since ownership checks require an exact user_id match).
-    user_id = db.Column(db.String(36), db.ForeignKey("users.id"), nullable=True)
+    user_id = db.Column(db.String(36), db.ForeignKey("users.id"), nullable=False)
     status = db.Column(db.String(20), nullable=False, default="processing")
     # Ingestion pipeline stage: queued -> extracting -> embedding ->
     # ready/failed. This alone gates chat availability. Kept in sync with
@@ -57,7 +64,7 @@ class Workspace(db.Model):
     topics_stage = db.Column(db.String(20), nullable=False, default="pending")
     topics_message = db.Column(db.Text, nullable=True)
     topics_error = db.Column(db.Text, nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
 
     files = db.relationship("ResourceFile", backref="workspace", cascade="all, delete-orphan")
     topics = db.relationship("Topic", backref="workspace", cascade="all, delete-orphan")
@@ -87,6 +94,46 @@ class ResourceFile(db.Model):
     workspace_id = db.Column(db.String(36), db.ForeignKey("workspaces.id"), nullable=False)
     filename = db.Column(db.String(255), nullable=False)
     storage_path = db.Column(db.String(500), nullable=False)
+    # sha256 of the PDF bytes; lets later steps recognise a re-upload of the
+    # same file (incremental ingestion).
+    content_hash = db.Column(db.String(64), nullable=True)
+
+
+class Chunk(db.Model):
+    """A text chunk of an uploaded file plus its embedding. This table is
+    the vector store (pgvector). Rows disappear with their file/workspace
+    via ON DELETE CASCADE, so no separate vector cleanup is ever needed.
+
+    chunk_hash identifies "this text, chunked and embedded this way" (see
+    app/services/ingestion.py:chunk_hash); UNIQUE(file_id, chunk_hash) is
+    what makes ingestion idempotent."""
+
+    __tablename__ = "chunks"
+
+    id = db.Column(db.String(36), primary_key=True, default=gen_uuid)
+    workspace_id = db.Column(
+        db.String(36), db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    file_id = db.Column(
+        db.String(36), db.ForeignKey("resource_files.id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_index = db.Column(db.Integer, nullable=False)
+    text = db.Column(db.Text, nullable=False)
+    chunk_hash = db.Column(db.String(64), nullable=False)
+    embedding_model = db.Column(db.String(100), nullable=False)
+    embedding = db.Column(Vector(Config.EMBEDDING_DIM), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint("file_id", "chunk_hash", name="uq_chunks_file_hash"),
+        Index(
+            "ix_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
 
 
 class Topic(db.Model):

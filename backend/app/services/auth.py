@@ -1,52 +1,69 @@
-"""Minimal guest-identity resolution.
+"""Session-based authentication.
 
-There's no signup/login yet — every visitor is resolved to a User row via a
-long-lived `guest_id` cookie, created lazily on first visit. This keeps a
-single ownership column (Workspace.user_id) that works the same whether the
-owner is a guest or (later) a real signed-up user: a future signup flow just
-fills in email/password_hash on the same User row.
+Users sign up with an email + password and log in to get a signed session
+cookie (Flask's built-in `session`, signed with Config.SECRET_KEY). Every
+route except the public ones below requires a logged-in user; there is no
+guest/anonymous access.
 """
-import uuid
+from flask import g, jsonify, request, session
 
-from flask import g, request
+from flask import current_app
 
 from app.extensions import db
 from app.models import User
 
-GUEST_COOKIE_NAME = "guest_id"
-GUEST_COOKIE_MAX_AGE = 60 * 60 * 24 * 365  # 1 year
+# Endpoints reachable without being logged in.
+PUBLIC_ENDPOINTS = {"auth.signup", "auth.login", "auth.logout", "auth.me"}
 
 
-def resolve_current_user():
-    """Flask before_request hook: resolve the caller's User from their
-    guest_id cookie, creating both a fresh guest_id and User row if this is
-    their first visit (or their cookie doesn't match any existing user).
-    Stashes the result on flask.g for route handlers to use."""
-    incoming = request.cookies.get(GUEST_COOKIE_NAME)
-    user = User.query.filter_by(guest_id=incoming).first() if incoming else None
+def login_user(user):
+    """Start a fresh session for `user`. Clearing first drops any prior
+    session contents so a pre-login session can't be carried over."""
+    session.clear()
+    session["user_id"] = user.id
+    session.permanent = True
 
-    g.new_guest_id = None
+
+def logout_user():
+    session.clear()
+
+
+def _load_session_user():
+    user_id = session.get("user_id")
+    if not user_id:
+        return None
+    user = db.session.get(User, user_id)
     if user is None:
-        new_guest_id = incoming or str(uuid.uuid4())
-        user = User(is_guest=True, guest_id=new_guest_id)
-        db.session.add(user)
-        db.session.commit()
-        g.new_guest_id = new_guest_id
-
-    g.current_user = user
+        # Cookie refers to a user that no longer exists — drop it.
+        session.clear()
+    return user
 
 
-def set_guest_cookie(response):
-    """Flask after_request hook: (re)issue the guest_id cookie whenever
-    resolve_current_user had to mint a new one."""
-    new_guest_id = getattr(g, "new_guest_id", None)
-    if new_guest_id:
-        response.set_cookie(
-            GUEST_COOKIE_NAME,
-            new_guest_id,
-            httponly=True,
-            samesite="Lax",
-            secure=False,  # local HTTP dev only; needs True behind HTTPS
-            max_age=GUEST_COOKIE_MAX_AGE,
-        )
-    return response
+def require_login():
+    """Flask before_request hook: resolve g.current_user from the session
+    and reject the request with 401 if there isn't one (except for CORS
+    preflights and the public auth endpoints)."""
+    g.current_user = _load_session_user()
+
+    if request.method == "OPTIONS" or request.endpoint in PUBLIC_ENDPOINTS:
+        return None
+    if g.current_user is None:
+        return jsonify({"error": "Authentication required"}), 401
+    return None
+
+
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def check_origin():
+    """CSRF defence in depth on top of SameSite=Lax: a state-changing
+    request that carries an Origin header must come from the configured
+    frontend. Requests with no Origin (curl, server-to-server, same-origin
+    form posts in some browsers) are allowed — browsers always send Origin
+    on cross-site POSTs, which is the case we're blocking."""
+    if request.method in SAFE_METHODS:
+        return None
+    origin = request.headers.get("Origin")
+    if origin and origin != current_app.config["FRONTEND_ORIGIN"]:
+        return jsonify({"error": "Origin not allowed"}), 403
+    return None

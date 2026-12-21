@@ -1,13 +1,16 @@
 Flask==3.0.3
 Flask-Cors==4.0.1
 Flask-SQLAlchemy==3.1.1
+Flask-Migrate==4.1.0
+psycopg[binary]==3.3.10
+pgvector==0.5.1
 celery==5.4.0
 redis==5.0.8
 requests==2.32.3
-qdrant-client==1.11.3
 langchain-text-splitters==0.3.0
 langchain-huggingface==0.1.0
 langchain-ollama==0.2.0
 sentence-transformers==3.1.1
 pypdf==5.0.1
 python-dotenv==1.0.1
+Flask-Limiter==3.8.0

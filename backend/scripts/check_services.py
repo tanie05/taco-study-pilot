@@ -36,13 +36,21 @@ def check_redis():
         return False, f"unreachable at {Config.REDIS_URL} ({exc})"
 
 
-def check_qdrant():
+def check_postgres():
     try:
-        resp = requests.get(f"{Config.QDRANT_URL}/collections", timeout=2)
-        resp.raise_for_status()
-        return True, f"reachable at {Config.QDRANT_URL}"
+        import psycopg
+        from sqlalchemy.engine import make_url
+
+        url = make_url(Config.SQLALCHEMY_DATABASE_URI)
+        where = f"{url.host}:{url.port}/{url.database}"
+        dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
+        with psycopg.connect(dsn, connect_timeout=2) as conn:
+            row = conn.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'").fetchone()
+        if row is None:
+            return False, f"reachable at {where} but the pgvector extension is missing — run `flask --app app:create_app db upgrade`"
+        return True, f"reachable at {where}, pgvector {row[0]}"
     except Exception as exc:
-        return False, f"unreachable at {Config.QDRANT_URL} ({exc})"
+        return False, f"unreachable ({exc}) — run `docker compose up -d postgres`"
 
 
 def check_ollama():
@@ -76,7 +84,7 @@ def check_celery_worker():
 
 CHECKS = [
     ("Redis (Celery broker)", check_redis),
-    ("Qdrant (vector store)", check_qdrant),
+    ("Postgres + pgvector", check_postgres),
     ("Ollama (local LLM)", check_ollama),
     ("Celery worker", check_celery_worker),
 ]

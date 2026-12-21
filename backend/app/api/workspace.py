@@ -9,8 +9,6 @@ from config import Config
 from app.extensions import db
 from app.models import Topic, Workspace
 from app.services.events import subscribe
-from app.services.qdrant_client import ensure_collection
-from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 workspace_bp = Blueprint("workspace", __name__)
 
@@ -33,8 +31,8 @@ def _get_owned_workspace(workspace_id):
 @workspace_bp.route("/workspace/mine", methods=["GET"])
 def get_mine():
     """Returns the caller's single workspace, if any — used by the
-    frontend on load to restore state across reloads via the guest_id
-    cookie instead of always starting at the upload screen."""
+    frontend on load to restore state across reloads via the login
+    session instead of always starting at the upload screen."""
     workspace = Workspace.query.filter_by(user_id=g.current_user.id).first()
     if workspace is None:
         return jsonify({"error": "No workspace"}), 404
@@ -54,9 +52,9 @@ def get_status(workspace_id):
 
 @workspace_bp.route("/workspace/<workspace_id>", methods=["DELETE"])
 def delete_workspace(workspace_id):
-    """Permanently delete a workspace: its Qdrant vectors, uploaded files
-    on disk, and DB rows (ResourceFile/Topic/Flashcard cascade via the
-    existing ORM relationships since this is a single-object delete)."""
+    """Permanently delete a workspace: uploaded files on disk and DB rows.
+    ResourceFile/Topic/Flashcard cascade via the ORM relationships, and
+    chunks (the vectors) via ON DELETE CASCADE in the database."""
     workspace = _get_owned_workspace(workspace_id)
     if workspace is None:
         return jsonify({"error": "Workspace not found"}), 404
@@ -65,12 +63,6 @@ def delete_workspace(workspace_id):
         # and would otherwise keep writing to rows/vectors being deleted
         # out from under it.
         return jsonify({"error": "Cannot delete while processing"}), 409
-
-    client = ensure_collection()
-    client.delete(
-        collection_name=Config.QDRANT_COLLECTION,
-        points_selector=Filter(must=[FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id))]),
-    )
 
     workspace_dir = os.path.join(Config.STORAGE_DIR, workspace_id)
     shutil.rmtree(workspace_dir, ignore_errors=True)
@@ -110,8 +102,13 @@ def stream_events(workspace_id):
     ingestion_stage = workspace.stage or workspace.status
     initial_events = [
         {"track": "ingestion", "stage": ingestion_stage, "message": workspace.stage_message, "error": workspace.error_message},
-        {"track": "topics", "stage": workspace.topics_stage, "message": workspace.topics_message, "error": workspace.topics_error},
     ]
+    if Config.TOPICS_ENABLED:
+        initial_events.append(
+            {"track": "topics", "stage": workspace.topics_stage, "message": workspace.topics_message, "error": workspace.topics_error}
+        )
+    # The stream ends once every active track has reached a terminal stage.
+    tracks_to_finish = len(initial_events)
 
     def generate():
         terminal_tracks = set()
@@ -120,7 +117,7 @@ def stream_events(workspace_id):
             if event["stage"] in TERMINAL_STAGES:
                 terminal_tracks.add(event["track"])
 
-        if len(terminal_tracks) == 2:
+        if len(terminal_tracks) == tracks_to_finish:
             return
 
         try:
@@ -131,7 +128,7 @@ def stream_events(workspace_id):
                 yield _sse_event(payload)
                 if payload.get("stage") in TERMINAL_STAGES:
                     terminal_tracks.add(payload.get("track"))
-                    if len(terminal_tracks) == 2:
+                    if len(terminal_tracks) == tracks_to_finish:
                         break
         except GeneratorExit:
             raise
@@ -148,6 +145,8 @@ def stream_events(workspace_id):
 @workspace_bp.route("/workspace/<workspace_id>/topics", methods=["GET"])
 def get_topics(workspace_id):
     """List the topics the LLM generated for this workspace once ingestion finished."""
+    if not Config.TOPICS_ENABLED:
+        return jsonify({"error": "Topics are disabled"}), 404
     workspace = _get_owned_workspace(workspace_id)
     if workspace is None:
         return jsonify({"error": "Workspace not found"}), 404

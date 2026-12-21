@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 @worker_ready.connect
 def _log_startup_checks(**kwargs):
     """Runs once when the worker comes online (not per-task) so a down
-    Qdrant/Ollama is a loud warning here instead of a task that silently
+    Postgres/Ollama is a loud warning here instead of a task that silently
     hangs later. Skips the Celery-worker-ping check — this *is* the worker."""
     from scripts.check_services import CHECKS
 

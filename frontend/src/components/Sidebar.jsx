@@ -10,8 +10,11 @@ export default function Sidebar({
   onNavigate,
   workspace,
   flashcardsEnabled,
+  showFlashcardsNav = true,
   onAddFiles,
   onDeleteWorkspace,
+  userEmail,
+  onLogout,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const workspaceCardRef = useRef(null);
@@ -57,13 +60,15 @@ export default function Sidebar({
         >
           Chat
         </button>
-        <button
-          className={`sidebar-nav-item ${currentPage === "flashcards" ? "active" : ""}`}
-          onClick={() => onNavigate("flashcards")}
-          disabled={!flashcardsEnabled}
-        >
-          Flashcards
-        </button>
+        {showFlashcardsNav && (
+          <button
+            className={`sidebar-nav-item ${currentPage === "flashcards" ? "active" : ""}`}
+            onClick={() => onNavigate("flashcards")}
+            disabled={!flashcardsEnabled}
+          >
+            Flashcards
+          </button>
+        )}
       </nav>
 
       {workspace && (
@@ -109,6 +114,13 @@ export default function Sidebar({
           <div className="sidebar-recent-item active">My Workspace</div>
         </>
       )}
+
+      <div className="sidebar-user">
+        <div className="sidebar-user-email" title={userEmail}>
+          {userEmail}
+        </div>
+        <button onClick={onLogout}>Log out</button>
+      </div>
     </aside>
   );
 }

@@ -555,3 +555,81 @@ button:disabled {
   font-size: 16px;
   color: var(--text-main);
 }
+
+/* ---- Auth page ---- */
+.auth-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
+}
+
+.auth-card {
+  width: 340px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 28px;
+  background: white;
+  border: 1px solid var(--border-soft);
+  border-radius: 16px;
+}
+
+.auth-card h2 {
+  margin: 4px 0 0;
+  color: var(--text-main);
+}
+
+.auth-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 14px;
+  color: var(--text-body);
+}
+
+.auth-card input {
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  font-size: 15px;
+}
+
+.auth-card input:focus {
+  outline: 2px solid var(--accent-soft);
+}
+
+.auth-hint,
+.auth-switch {
+  margin: 0;
+  font-size: 13px;
+}
+
+.link-button {
+  background: none;
+  color: var(--accent-dark);
+  padding: 0;
+  text-decoration: underline;
+}
+
+.link-button:hover:not(:disabled) {
+  background: none;
+}
+
+.sidebar-user {
+  margin-top: auto;
+  padding: 12px 8px 0;
+  border-top: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.sidebar-user-email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
