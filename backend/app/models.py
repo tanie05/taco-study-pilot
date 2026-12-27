@@ -68,7 +68,7 @@ class Workspace(db.Model):
 
     files = db.relationship("ResourceFile", backref="workspace", cascade="all, delete-orphan")
     topics = db.relationship("Topic", backref="workspace", cascade="all, delete-orphan")
-    chat_messages = db.relationship("ChatMessage", backref="workspace", cascade="all, delete-orphan")
+    conversations = db.relationship("Conversation", backref="workspace", cascade="all, delete-orphan")
 
     def to_dict(self):
         return {
@@ -183,31 +183,75 @@ class Flashcard(db.Model):
         return {"question": self.question, "answer": self.answer}
 
 
-class ChatMessage(db.Model):
-    """One chat turn (question + answer), answered asynchronously by a Celery
-    task. status: queued -> retrieving -> generating -> ready/failed. The row
-    is the source of truth for clients that connect late; live progress is
-    also pushed over Redis pub/sub (see app/services/events.py)."""
+class Conversation(db.Model):
+    """One chat thread inside a workspace (like one entry in ChatGPT's
+    sidebar). A workspace can hold many. `summary` is a rolling LLM summary
+    of the older turns and `summary_through` is the created_at of the last
+    message it covers; turns newer than that are replayed verbatim in the
+    prompt (see app/services/chat_history.py)."""
 
-    __tablename__ = "chat_messages"
+    __tablename__ = "conversations"
 
     id = db.Column(db.String(36), primary_key=True, default=gen_uuid)
     workspace_id = db.Column(
         db.String(36), db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    question = db.Column(db.Text, nullable=False)
-    status = db.Column(db.String(20), nullable=False, default="queued")
-    answer = db.Column(db.Text, nullable=True)
-    sources = db.Column(db.JSON, nullable=True)
-    error_message = db.Column(db.Text, nullable=True)
+    title = db.Column(db.String(120), nullable=True)
+    summary = db.Column(db.Text, nullable=True)
+    summary_through = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    updated_at = db.Column(db.DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    messages = db.relationship(
+        "ChatMessage", backref="conversation", cascade="all, delete-orphan", order_by="ChatMessage.created_at"
+    )
 
     def to_dict(self):
         return {
             "id": self.id,
+            "workspace_id": self.workspace_id,
+            "title": self.title,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class ChatMessage(db.Model):
+    """One message of a conversation: role "user" (the question) or
+    "assistant" (the answer). A question creates both rows at once. The user
+    row is already status "ready"; the assistant row is answered
+    asynchronously by a Celery task and moves queued -> retrieving ->
+    generating -> ready/failed, with `content` and `sources` filled in at
+    the end. `parent_id` links an assistant row to the user message it
+    answers. The row is the source of truth for clients that connect late;
+    live progress is also pushed over Redis pub/sub (see
+    app/services/events.py), keyed by the assistant message id."""
+
+    __tablename__ = "chat_messages"
+
+    id = db.Column(db.String(36), primary_key=True, default=gen_uuid)
+    conversation_id = db.Column(
+        db.String(36), db.ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    parent_id = db.Column(db.String(36), db.ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=True)
+    role = db.Column(db.String(20), nullable=False)  # "user" | "assistant"
+    content = db.Column(db.Text, nullable=True)  # NULL for an assistant row until it is answered
+    status = db.Column(db.String(20), nullable=False, default="ready")
+    sources = db.Column(db.JSON, nullable=True)  # assistant rows only: the chunks the answer was based on
+    error_message = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (Index("ix_chat_messages_conversation_created", "conversation_id", "created_at"),)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "conversation_id": self.conversation_id,
+            "parent_id": self.parent_id,
+            "role": self.role,
+            "content": self.content,
             "status": self.status,
-            "question": self.question,
-            "answer": self.answer,
             "sources": self.sources,
             "error": self.error_message,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }

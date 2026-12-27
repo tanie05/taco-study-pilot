@@ -53,6 +53,10 @@ class Config:
     # new chunker re-embeds instead of silently mixing old and new chunks.
     CHUNKER_VERSION = "v1"
     RETRIEVAL_K = 5  # number of chunks retrieved per query
+    # Chat memory: this many of the most recent turns (question + answer) are
+    # replayed verbatim in the prompt; older turns are folded into a rolling
+    # summary (see app/services/chat_history.py).
+    CHAT_HISTORY_TURNS = int(os.getenv("CHAT_HISTORY_TURNS", "4"))
     # Topics/flashcards are switched off for now (roadmap step 12 re-enables
     # them). All the code stays in place; this one flag gates the blueprint,
     # the Celery topics phase, the SSE "topics" track and the /topics route.

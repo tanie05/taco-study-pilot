@@ -10,6 +10,7 @@ from app.celery_app import celery_app
 from config import Config
 from app.extensions import db
 from app.models import ChatMessage, Chunk, ResourceFile, Topic, Workspace
+from app.services.chat_history import get_history, update_summary
 from app.services.events import publish_chat_stage, publish_stage
 from app.services.ingestion import chunk_text, embed_and_store, extract_text
 from app.services.rag import answer_question
@@ -238,21 +239,33 @@ def _set_chat_stage(chat, stage, error=None, extra=None):
 
 @celery_app.task(name="answer_chat_message")
 def answer_chat_message(message_id):
-    """Background job triggered by POST /chat: runs the RAG pipeline and
-    publishes each stage so GET /chat/<id>/events can stream it live."""
+    """Background job triggered by POST /chat. `message_id` is the assistant
+    row; its parent is the user's question. Runs the RAG pipeline with the
+    conversation's history and publishes each stage so
+    GET /chat/<id>/events can stream it live."""
     app = _get_app()
     with app.app_context():
         chat = db.session.get(ChatMessage, message_id)
         if chat is None:
             logger.warning("answer_chat_message: message %s not found", message_id)
             return
+        conversation_id = chat.conversation_id
         try:
+            question = db.session.get(ChatMessage, chat.parent_id)
+            workspace_id = chat.conversation.workspace_id
+            # Only turns older than this question: a second question sent
+            # while an earlier one is still running must not see it.
+            history = get_history(conversation_id, before=question.created_at)
             result = answer_question(
-                chat.workspace_id, chat.question, on_stage=lambda stage: _set_chat_stage(chat, stage)
+                workspace_id,
+                question.content,
+                history=history["messages"],
+                summary=history["summary"],
+                on_stage=lambda stage: _set_chat_stage(chat, stage),
             )
-            chat.answer = result["answer"]
+            chat.content = result["answer"]
             chat.sources = result["sources"]
-            _set_chat_stage(chat, "ready", extra={"answer": chat.answer, "sources": chat.sources})
+            _set_chat_stage(chat, "ready", extra={"answer": chat.content, "sources": chat.sources})
         except Exception:
             logger.exception("chat %s: failed to answer", message_id)
             db.session.rollback()
@@ -260,3 +273,12 @@ def answer_chat_message(message_id):
             _set_chat_stage(
                 chat, "failed", error="The assistant is unavailable right now. Please try again in a moment."
             )
+            return
+
+        # After the answer is out, so the user never waits on it. A failure
+        # here only means the summary lags behind until the next turn.
+        try:
+            update_summary(conversation_id)
+        except Exception:
+            logger.exception("chat %s: could not update conversation summary", message_id)
+            db.session.rollback()
