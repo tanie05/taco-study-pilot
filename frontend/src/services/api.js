@@ -117,12 +117,33 @@ export function getTopics(workspaceId) {
 }
 
 // RAG chat: answers are grounded in the workspace's uploaded documents.
-// Returns immediately with { message_id }; the answer is produced in the
-// background — follow it with subscribeToChatEvents.
-export function sendChatMessage(workspaceId, message) {
+// Pass conversationId to continue a conversation; omit it to start a new one.
+// Returns immediately with { message_id, user_message_id, conversation_id };
+// message_id is the assistant message that will hold the answer — the answer
+// is produced in the background, follow it with subscribeToChatEvents.
+export function sendChatMessage(workspaceId, message, conversationId) {
   return api
-    .post("/chat", { workspace_id: workspaceId, message })
+    .post("/chat", { workspace_id: workspaceId, message, conversation_id: conversationId })
     .then((res) => res.data);
+}
+
+// A workspace's conversations, most recently active first:
+// [{ id, title, created_at, updated_at }]
+export function listConversations(workspaceId) {
+  return api
+    .get("/conversations", { params: { workspace_id: workspaceId } })
+    .then((res) => res.data.conversations);
+}
+
+// Messages of one conversation, oldest first. Each is
+//   { id, role: "user" | "assistant", content, status, sources, error, created_at }
+// An assistant message whose status isn't "ready"/"failed" is still being
+// answered — follow it with subscribeToChatEvents(message.id).
+// `before` (an ISO timestamp) loads the page of older messages.
+export function getConversationMessages(conversationId, { limit, before } = {}) {
+  return api
+    .get(`/conversations/${conversationId}/messages`, { params: { limit, before } })
+    .then((res) => res.data.messages);
 }
 
 // Streams one chat answer's progress via SSE. Each event payload:
