@@ -43,11 +43,15 @@ def retrieve_chunks(workspace_id, query, k=None):
 NO_ANSWER = "I don't have enough information to answer that question based on the provided documents."
 
 
-def answer_question(workspace_id, question):
+def answer_question(workspace_id, question, on_stage=None):
     """Core RAG step: retrieve relevant chunks, then ask the LLM to answer
     using only that context (grounds the answer, discourages hallucination).
     Returns {"answer": str, "sources": [{"filename", "chunk_index", "text"}]}
-    — the sources are exactly the chunks the model was shown."""
+    — the sources are exactly the chunks the model was shown.
+    `on_stage(stage)` (optional) is called with "retrieving" and "generating"
+    so callers can report live progress."""
+    if on_stage:
+        on_stage("retrieving")
     records = retrieve_chunk_records(workspace_id, question)
 
     if not records:
@@ -62,6 +66,8 @@ Documents:
 Provide a clear, helpful answer using only the information from these documents. If you can't find the answer in the documents, say "{NO_ANSWER}"
 """
 
+    if on_stage:
+        on_stage("generating")
     llm = get_llm()
     messages = [
         SystemMessage(content="You are a helpful study assistant that answers questions based only on the provided documents."),

@@ -68,6 +68,7 @@ class Workspace(db.Model):
 
     files = db.relationship("ResourceFile", backref="workspace", cascade="all, delete-orphan")
     topics = db.relationship("Topic", backref="workspace", cascade="all, delete-orphan")
+    chat_messages = db.relationship("ChatMessage", backref="workspace", cascade="all, delete-orphan")
 
     def to_dict(self):
         return {
@@ -180,3 +181,33 @@ class Flashcard(db.Model):
 
     def to_dict(self):
         return {"question": self.question, "answer": self.answer}
+
+
+class ChatMessage(db.Model):
+    """One chat turn (question + answer), answered asynchronously by a Celery
+    task. status: queued -> retrieving -> generating -> ready/failed. The row
+    is the source of truth for clients that connect late; live progress is
+    also pushed over Redis pub/sub (see app/services/events.py)."""
+
+    __tablename__ = "chat_messages"
+
+    id = db.Column(db.String(36), primary_key=True, default=gen_uuid)
+    workspace_id = db.Column(
+        db.String(36), db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    question = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="queued")
+    answer = db.Column(db.Text, nullable=True)
+    sources = db.Column(db.JSON, nullable=True)
+    error_message = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "status": self.status,
+            "question": self.question,
+            "answer": self.answer,
+            "sources": self.sources,
+            "error": self.error_message,
+        }

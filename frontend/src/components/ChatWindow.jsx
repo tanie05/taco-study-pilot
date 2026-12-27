@@ -1,10 +1,23 @@
-import { useState } from "react";
-import { sendChatMessage } from "../services/api";
+import { useEffect, useRef, useState } from "react";
+import { sendChatMessage, subscribeToChatEvents } from "../services/api";
 
 export default function ChatWindow({ workspaceId }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+
+  const [status, setStatus] = useState("Thinking...");
+  const unsubscribeRef = useRef(null);
+
+  // Close any open stream if the window unmounts mid-answer.
+  useEffect(() => () => unsubscribeRef.current?.(), []);
+
+  function finish(text) {
+    unsubscribeRef.current?.();
+    unsubscribeRef.current = null;
+    setMessages((prev) => [...prev, { role: "assistant", text }]);
+    setSending(false);
+  }
 
   async function handleSend() {
     const question = input.trim();
@@ -13,15 +26,21 @@ export default function ChatWindow({ workspaceId }) {
     setMessages((prev) => [...prev, { role: "user", text: question }]);
     setInput("");
     setSending(true);
+    setStatus("Thinking...");
 
     try {
-      const { answer } = await sendChatMessage(workspaceId, question);
-      setMessages((prev) => [...prev, { role: "assistant", text: answer }]);
+      const { message_id } = await sendChatMessage(workspaceId, question);
+      unsubscribeRef.current = subscribeToChatEvents(message_id, {
+        onEvent: ({ stage, message, error, answer }) => {
+          if (stage === "ready") return finish(answer);
+          if (stage === "failed") return finish(error || "Something went wrong.");
+          if (message) setStatus(message);
+        },
+        // EventSource auto-reconnects; the server replays current state.
+        onError: () => setStatus("Having trouble connecting, retrying..."),
+      });
     } catch (err) {
-      const text = err.response?.data?.error || "Something went wrong.";
-      setMessages((prev) => [...prev, { role: "assistant", text }]);
-    } finally {
-      setSending(false);
+      finish(err.response?.data?.error || "Something went wrong.");
     }
   }
 
@@ -33,7 +52,7 @@ export default function ChatWindow({ workspaceId }) {
             {m.text}
           </div>
         ))}
-        {sending && <div className="chat-message chat-message-assistant">Thinking...</div>}
+        {sending && <div className="chat-message chat-message-assistant">{status}</div>}
       </div>
       <div className="chat-input">
         <input

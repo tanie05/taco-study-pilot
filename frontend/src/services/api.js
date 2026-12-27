@@ -117,10 +117,37 @@ export function getTopics(workspaceId) {
 }
 
 // RAG chat: answers are grounded in the workspace's uploaded documents.
+// Returns immediately with { message_id }; the answer is produced in the
+// background — follow it with subscribeToChatEvents.
 export function sendChatMessage(workspaceId, message) {
   return api
     .post("/chat", { workspace_id: workspaceId, message })
     .then((res) => res.data);
+}
+
+// Streams one chat answer's progress via SSE. Each event payload:
+//   { stage: "queued" | "retrieving" | "generating" | "ready" | "failed",
+//     message: string | null, error: string | null,
+//     answer?: string, sources?: [...] }   // answer/sources only on "ready"
+// Returns an unsubscribe function.
+export function subscribeToChatEvents(messageId, { onEvent, onError }) {
+  const source = new EventSource(`${baseURL}/chat/${messageId}/events`, {
+    withCredentials: true,
+  });
+
+  source.onmessage = (event) => {
+    try {
+      onEvent(JSON.parse(event.data));
+    } catch {
+      // Malformed payload; ignore and wait for the next event.
+    }
+  };
+
+  source.onerror = (event) => {
+    onError?.(event);
+  };
+
+  return () => source.close();
 }
 
 // Generates flashcards for a topic on demand (not precomputed).

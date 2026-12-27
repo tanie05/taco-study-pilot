@@ -72,3 +72,30 @@ def listen(pubsub, poll_timeout=15):
             yield json.loads(message["data"])
         except (TypeError, ValueError):
             logger.warning("events: dropping malformed message: %r", message["data"])
+
+
+# ---- Chat answers: one channel per ChatMessage ----
+
+def _chat_channel(message_id):
+    return f"chat:{message_id}:events"
+
+
+def publish_chat_stage(message_id, stage, message=None, error=None, extra=None):
+    """Publish a chat-answer stage update (queued/retrieving/generating/
+    ready/failed). `extra` carries the answer + sources on "ready". Never
+    raises; the ChatMessage row is the source of truth."""
+    payload = {"stage": stage, "message": message, "error": error}
+    if extra:
+        payload.update(extra)
+    try:
+        _get_client().publish(_chat_channel(message_id), json.dumps(payload))
+    except Exception:
+        logger.exception("events: failed to publish chat stage %r for message %s", stage, message_id)
+
+
+def open_chat_subscription(message_id):
+    """Like open_subscription, for one chat message. Subscribe BEFORE
+    reading the row so no update falls in the gap. Caller must close()."""
+    pubsub = _get_client().pubsub()
+    pubsub.subscribe(_chat_channel(message_id))
+    return pubsub

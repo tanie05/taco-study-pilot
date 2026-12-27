@@ -9,9 +9,10 @@ from sqlalchemy.exc import OperationalError
 from app.celery_app import celery_app
 from config import Config
 from app.extensions import db
-from app.models import Chunk, ResourceFile, Topic, Workspace
-from app.services.events import publish_stage
+from app.models import ChatMessage, Chunk, ResourceFile, Topic, Workspace
+from app.services.events import publish_chat_stage, publish_stage
 from app.services.ingestion import chunk_text, embed_and_store, extract_text
+from app.services.rag import answer_question
 from app.services.topics import generate_topics
 
 logger = logging.getLogger(__name__)
@@ -219,3 +220,43 @@ def process_workspace(self, workspace_id):
         logger.info("workspace %s: ingestion complete, status=ready (chat unlocked)", workspace_id)
         if Config.TOPICS_ENABLED:
             _generate_topics_phase(workspace)
+
+
+CHAT_STAGE_MESSAGES = {
+    "queued": "Waiting to start...",
+    "retrieving": "Searching your documents...",
+    "generating": "Writing an answer...",
+}
+
+
+def _set_chat_stage(chat, stage, error=None, extra=None):
+    chat.status = stage
+    chat.error_message = error
+    db.session.commit()
+    publish_chat_stage(chat.id, stage, message=CHAT_STAGE_MESSAGES.get(stage), error=error, extra=extra)
+
+
+@celery_app.task(name="answer_chat_message")
+def answer_chat_message(message_id):
+    """Background job triggered by POST /chat: runs the RAG pipeline and
+    publishes each stage so GET /chat/<id>/events can stream it live."""
+    app = _get_app()
+    with app.app_context():
+        chat = db.session.get(ChatMessage, message_id)
+        if chat is None:
+            logger.warning("answer_chat_message: message %s not found", message_id)
+            return
+        try:
+            result = answer_question(
+                chat.workspace_id, chat.question, on_stage=lambda stage: _set_chat_stage(chat, stage)
+            )
+            chat.answer = result["answer"]
+            chat.sources = result["sources"]
+            _set_chat_stage(chat, "ready", extra={"answer": chat.answer, "sources": chat.sources})
+        except Exception:
+            logger.exception("chat %s: failed to answer", message_id)
+            db.session.rollback()
+            chat = db.session.get(ChatMessage, message_id)
+            _set_chat_stage(
+                chat, "failed", error="The assistant is unavailable right now. Please try again in a moment."
+            )
